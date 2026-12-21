@@ -36,6 +36,7 @@ isolated class AdaptiveState {
     private boolean forcedToolChoiceRejected = false;
     private boolean toolsRejected = false;
     private boolean jsonObjectRejected = false;
+    private boolean streamOptionsRejected = false;
 
     isolated function getMaxTokensField(readonly & CompatibilityConfig compatibility) returns MaxTokensField {
         MaxTokensField? configured = compatibility.maxTokensField;
@@ -86,6 +87,18 @@ isolated class AdaptiveState {
     isolated function markJsonObjectRejected() {
         lock {
             self.jsonObjectRejected = true;
+        }
+    }
+
+    isolated function isStreamOptionsRejected() returns boolean {
+        lock {
+            return self.streamOptionsRejected;
+        }
+    }
+
+    isolated function markStreamOptionsRejected() {
+        lock {
+            self.streamOptionsRejected = true;
         }
     }
 }
@@ -249,20 +262,8 @@ isolated function postJson(http:Client llmClient, string path, map<string> & rea
                 response);
     }
 
-    int statusCode = response.statusCode;
-    if statusCode >= 300 {
-        string|http:ClientError textPayload = response.getTextPayload();
-        // Some gateways echo the request credentials in error responses; never return or log them.
-        string responseBody = redactCredentials((textPayload is string) ? textPayload : "", headers);
-        string message = string `Error while connecting to the model: HTTP ${statusCode}`;
-        string? providerMessage = extractProviderErrorMessage(responseBody);
-        if providerMessage is string {
-            // Redacted again in case the extracted message decodes an escaped form that was not matched.
-            message = string `${message}: ${redactCredentials(providerMessage, headers)}`;
-        }
-        log:printDebug("OpenAI-compatible endpoint returned an error response", statusCode = statusCode,
-                body = truncate(responseBody, MAX_LOGGED_BODY_LENGTH));
-        return error ai:LlmConnectionError(message, statusCode = statusCode, body = responseBody);
+    if response.statusCode >= 300 {
+        return toErrorResponseError(response, headers);
     }
 
     json|http:ClientError payload = response.getJsonPayload();
@@ -271,6 +272,29 @@ isolated function postJson(http:Client llmClient, string path, map<string> & rea
                 "Invalid response received from the model: the response is not valid JSON", payload);
     }
     return payload;
+}
+
+# Converts an HTTP error response (status 300 or above) into an `ai:LlmConnectionError` whose detail carries
+# `statusCode` and the redacted `body`, to allow fallback decisions.
+#
+# + response - The HTTP error response
+# + headers - The request headers, whose credentials are redacted from the body and the message
+# + return - The connection error
+isolated function toErrorResponseError(http:Response response, map<string> & readonly headers)
+        returns ai:LlmConnectionError {
+    int statusCode = response.statusCode;
+    string|http:ClientError textPayload = response.getTextPayload();
+    // Some gateways echo the request credentials in error responses; never return or log them.
+    string responseBody = redactCredentials((textPayload is string) ? textPayload : "", headers);
+    string message = string `Error while connecting to the model: HTTP ${statusCode}`;
+    string? providerMessage = extractProviderErrorMessage(responseBody);
+    if providerMessage is string {
+        // Redacted again in case the extracted message decodes an escaped form that was not matched.
+        message = string `${message}: ${redactCredentials(providerMessage, headers)}`;
+    }
+    log:printDebug("OpenAI-compatible endpoint returned an error response", statusCode = statusCode,
+            body = truncate(responseBody, MAX_LOGGED_BODY_LENGTH));
+    return error ai:LlmConnectionError(message, statusCode = statusCode, body = responseBody);
 }
 
 # Replaces the credentials sent in the request headers (the `Authorization` header and any header whose name suggests
