@@ -200,3 +200,44 @@ type ChatCompletionResponse record {
     ChatChoice[]? choices?;
     Usage? usage?;
 };
+
+// A chunk of a streamed chat completion (the `data` of one server-sent event).
+type StreamChunk record {
+    string? id?;
+    string? model?;
+    StreamChoice[]? choices?;
+    Usage? usage?;
+    // Error details sent by some servers in place of a chunk: an object with a `message`, or a string
+    json 'error?;
+};
+
+type StreamChoice record {
+    int? index?;
+    StreamDelta? delta?;
+    string? finish_reason?;
+};
+
+type StreamDelta record {
+    string? role?;
+    // A text fragment (standard) or an array of text parts (some servers)
+    json content?;
+    string? reasoning_content?;
+    string? reasoning?;
+    StreamToolCall[]? tool_calls?;
+    # Deprecated single function call field
+    StreamFunctionCall? function_call?;
+};
+
+type StreamToolCall record {
+    // Fragments of one call share an index; some servers leave it out
+    int? index?;
+    string? id?;
+    string? 'type?;
+    StreamFunctionCall? 'function?;
+};
+
+type StreamFunctionCall record {
+    string? name?;
+    // A JSON-string fragment of the arguments (standard) or the whole arguments as an object (some servers)
+    json arguments?;
+};

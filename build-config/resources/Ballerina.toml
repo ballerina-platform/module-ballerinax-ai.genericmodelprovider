@@ -9,6 +9,12 @@ org = "ballerinax"
 repository = "https://github.com/ballerina-platform/module-ballerinax-ai.genericmodelprovider"
 version = "@toml.version@"
 
+# The streaming API (`chatAsStream`, `generateAsStream`, `ChatMessageChunk`) needs ballerina/ai 1.20.0.
+[[dependency]]
+org = "ballerina"
+name = "ai"
+version = "1.20.0"
+
 [platform.java21]
 graalvmCompatible = true
 

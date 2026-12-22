@@ -10,7 +10,7 @@ Z.ai (GLM), OpenRouter, Mistral, vLLM, LM Studio and Ollama, without waiting for
 > Anthropic Messages API or the Gemini API) require their dedicated model provider.
 
 The provider implements `ai:ModelProvider`, so it can be used with `ai:Agent` and `generate` of the `ballerina/ai`
-module.
+module. It also streams responses with `chatAsStream` and `generateAsStream`.
 
 ### How it adapts to different servers
 
@@ -24,18 +24,21 @@ OpenAI-compatible servers differ in small ways. Instead of requiring provider-sp
   instead. If the model replies with text instead of a tool call, the JSON in the text is parsed.
 - Reads reasoning output from either `reasoning_content` or `reasoning`, removes inline `<think>` blocks from
   responses, and accepts tool call arguments as a JSON string or an object.
+- When streaming, asks for token usage with `stream_options` and stops sending it if the server rejects it. A server
+  that ignores `stream: true` and returns the whole response still works: the response is passed on as a stream.
 
 A fallback is used only when the server's error message states that the field or feature is unsupported, and it is
-remembered for the lifetime of the provider instance only after the fallback request succeeds. Each fallback is
-logged as a warning. To avoid the extra requests, set the matching
+remembered for the lifetime of the provider instance only after the fallback request succeeds (for a stream, once its
+first valid event arrives). Each fallback is logged as a warning. To avoid the extra requests, set the matching
 [compatibility](#compatibility-configuration) field (for example, `maxTokensField: MAX_COMPLETION_TOKENS` for OpenAI
 reasoning models such as `gpt-5`).
 
 > **Request cost:** until the fallbacks are learned, a single `generate` call can send up to six billable requests:
 > up to three structured-output strategies (forced tool choice, `tool_choice: "auto"`, JSON mode), each of which may be
-> retried once with the other max tokens field. `chat` sends at most two. Once a fallback is remembered, later calls
-> on the same provider instance send one request. Setting the [compatibility](#compatibility-configuration) fields
-> up front avoids the extra requests entirely.
+> retried once with the other max tokens field. `chat` sends at most two. `chatAsStream` and `generateAsStream` send at
+> most three: they may also retry once without `stream_options`. Once a fallback is remembered, later calls on the same
+> provider instance send one request. Setting the [compatibility](#compatibility-configuration) fields up front (or
+> adding `stream_options` to `dropParams`) avoids the extra requests entirely.
 
 ## Quickstart
 
@@ -88,7 +91,38 @@ string text = "Ballerina is an open-source programming language for writing netw
 Summary summary = check model->generate(`Summarize the following text: ${text}`);
 ```
 
-### Step 5: Use with an agent
+### Step 5: Stream responses
+
+`chatAsStream` streams the response as chunks. Each chunk carries an answer text fragment (`content`), a reasoning
+fragment (`reasoning`), tool call fragments (`toolCalls`, correlated by `index`), or, on the last chunk, the
+`finishReason`. `generateAsStream` streams only the answer text.
+
+```ballerina
+stream<ai:ChatMessageChunk, ai:Error?> chunks = check model->chatAsStream([{role: "user", content: "Tell me a story."}]);
+check from ai:ChatMessageChunk chunk in chunks
+    do {
+        io:print(chunk.content ?: "");
+    };
+
+stream<string, ai:Error?> text = check model->generateAsStream(`Write a haiku about the sea.`);
+check from string fragment in text
+    do {
+        io:print(fragment);
+    };
+```
+
+A stream that ends before the model finishes its answer (for example, when the connection drops) ends with an
+`ai:LlmConnectionError`. When the model stops at its token limit or its content filter, `generateAsStream` ends with an
+`ai:LlmInvalidGenerationError` after the text received up to that point. Close a stream that you stop reading early.
+
+Reasoning is read from the `reasoning_content` and `reasoning` fields and from `<think>...</think>` blocks in the answer.
+If the server's chat template opens the `<think>` block in the prompt, so that only the closing tag is streamed, the
+reasoning before it cannot be told apart from the answer in time and is streamed as answer text; the closing tag itself
+is removed. A `<think>` block that starts after the answer has started is held back until its `</think>` arrives, and
+then streamed as reasoning; if the answer ends without one, the tag and the text after it are streamed as answer text,
+as `chat` returns them.
+
+### Step 6: Use with an agent
 
 ```ballerina
 final ai:Agent agent = check new (
