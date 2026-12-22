@@ -271,16 +271,16 @@ public isolated distinct client class ModelProvider {
     // the returned stream's iterator otherwise.
     private isolated function openChunkStream(map<json> body, StreamSpan span, ReasoningStore? reasoningStore)
             returns stream<ai:ChatMessageChunk, ai:Error?>|ai:Error {
-        SseEventStream|ai:Error events = openChatCompletionStream(self.llmClient, self.requestHeaders, body,
+        OpenedStream|ai:Error opened = openChatCompletionStream(self.llmClient, self.requestHeaders, body,
                 self.maxTokens, self.compatibility, self.adaptiveState);
-        if events is ai:Error {
+        if opened is ai:Error {
             log:printError(string `Error response received from the OpenAI-compatible Chat Completions API: ${
-                    events.message()}`);
-            span.close(events);
-            return events;
+                    opened.message()}`);
+            span.close(opened);
+            return opened;
         }
-        return new stream<ai:ChatMessageChunk, ai:Error?>(
-            new ChatCompletionStreamIterator(events, span, self.requestHeaders, reasoningStore));
+        return new stream<ai:ChatMessageChunk, ai:Error?>(new ChatCompletionStreamIterator(opened.events, span,
+                self.requestHeaders, reasoningStore, fallbacks = opened.fallbacks));
     }
 
     # Sends a chat request to the model and generates a value that belongs to the type

@@ -276,16 +276,71 @@ function testStreamStrayClosingThinkTagIsDropped() returns error? {
 function testThinkTagSplitter() {
     ThinkTagSplitter splitter = new;
     TextSegment[] segments = [];
-    foreach string fragment in ["Intro <", "think", ">a<", "/think", ">", " b", "<th"] {
+    foreach string fragment in ["<", "think", ">a<", "/think", ">", " b", "<th"] {
+        segments.push(...splitter.push(fragment));
+    }
+    segments.push(...splitter.drain());
+    test:assertEquals(segments, [
+        {reasoning: true, text: "a"},
+        {reasoning: false, text: "b"},
+        {reasoning: false, text: "<th"}
+    ]);
+}
+
+@test:Config {groups: ["stream"]}
+function testThinkTagSplitterHoldsBlocksLaterInTheAnswer() {
+    // A closed block later in the answer is reasoning, as in `chat`; it is held back until it is closed.
+    ThinkTagSplitter splitter = new;
+    TextSegment[] segments = [];
+    foreach string fragment in ["Intro <", "think", ">a<", "/think", ">", " b"] {
         segments.push(...splitter.push(fragment));
     }
     segments.push(...splitter.drain());
     test:assertEquals(segments, [
         {reasoning: false, text: "Intro "},
         {reasoning: true, text: "a"},
-        {reasoning: false, text: "b"},
-        {reasoning: false, text: "<th"}
+        {reasoning: false, text: " b"}
     ]);
+
+    // An unclosed block later in the answer is answer text, tag included, as in `chat`.
+    ThinkTagSplitter unclosedSplitter = new;
+    TextSegment[] unclosedSegments = [];
+    foreach string fragment in ["Use the <think>", " tag", " here.<"] {
+        unclosedSegments.push(...unclosedSplitter.push(fragment));
+    }
+    unclosedSegments.push(...unclosedSplitter.drain());
+    test:assertEquals(unclosedSegments, [
+        {reasoning: false, text: "Use the "},
+        {reasoning: false, text: "<think> tag here.<"}
+    ]);
+
+    // Whitespace before a block does not start the answer, so the block is still streamed as reasoning.
+    ThinkTagSplitter leadingSplitter = new;
+    TextSegment[] leadingSegments = leadingSplitter.push("\n<think>a");
+    test:assertEquals(leadingSegments, [{reasoning: false, text: "\n"}, {reasoning: true, text: "a"}]);
+}
+
+@test:Config {groups: ["stream"]}
+function testStreamUnclosedThinkLaterInTheAnswerIsContent() returns error? {
+    string expected = "Use the <think> tag to mark reasoning.";
+    test:assertEquals(stripThinkBlocks(expected), expected, "chat keeps an unclosed tag");
+    ChunkResult [chunks, err] = check streamChat("quotedthink");
+    test:assertEquals(err, ());
+    test:assertEquals(joinContent(chunks), expected);
+    test:assertEquals(joinReasoning(chunks), "");
+
+    ModelProvider streamingProvider = check streamProvider("quotedthink");
+    TextResult [texts, textErr] = readTexts(check startGenerateStream(streamingProvider, `Hi`));
+    test:assertEquals(textErr, ());
+    test:assertEquals(string:'join("", ...texts), expected);
+}
+
+@test:Config {groups: ["stream"]}
+function testStreamClosedThinkLaterInTheAnswerIsReasoning() returns error? {
+    ChunkResult [chunks, err] = check streamChat("midthink");
+    test:assertEquals(err, ());
+    test:assertEquals(joinContent(chunks), stripThinkBlocks("Before <think>note</think> after"));
+    test:assertEquals(joinReasoning(chunks), "note");
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -337,6 +392,20 @@ function testStreamToolCallsSharingAnIndex() returns error? {
         "call_1|getWeather|{\"city\":\"A\"}",
         "call_2|getWeather|{\"city\":\"B\"}"
     ]);
+}
+
+@test:Config {groups: ["stream"]}
+function testStreamToolCallContinuedByIdOnly() returns error? {
+    ChunkResult [chunks, err] = check streamChat("idonlycontinuation");
+    test:assertEquals(err, ());
+    test:assertEquals(assembleToolCalls(chunks), ["call_1|getWeather|{\"city\":\"A\"}"]);
+}
+
+@test:Config {groups: ["stream"]}
+function testStreamToolCallContinuedByIndexOnly() returns error? {
+    ChunkResult [chunks, err] = check streamChat("indexonlycontinuation");
+    test:assertEquals(err, ());
+    test:assertEquals(assembleToolCalls(chunks), ["call_1|getWeather|{\"city\":\"A\"}"]);
 }
 
 @test:Config {groups: ["stream"]}
@@ -408,6 +477,25 @@ function testStreamErrorEventEndsWithModelMessage() returns error? {
     test:assertEquals(joinContent(chunks), "Partial");
     test:assertTrue(err is ai:LlmInvalidResponseError);
     test:assertEquals((<error>err).message(), "Rate limit exceeded");
+}
+
+@test:Config {groups: ["stream"], dataProvider: errorAfterCompleteAnswerScenarios}
+function testStreamErrorAfterCompleteAnswerIsIgnored(string scenario, ai:FinishReason expected) returns error? {
+    ChunkResult [chunks, err] = check streamChat(scenario);
+    test:assertEquals(err, (), string `Expected no error: ${describeError(err)}`);
+    test:assertEquals(finishReasons(chunks), [expected]);
+}
+
+function errorAfterCompleteAnswerScenarios() returns [string, ai:FinishReason][] =>
+    [["errorafterstop", ai:STOP], ["erroraftertoolcalls", ai:TOOL_CALLS]];
+
+@test:Config {groups: ["stream"]}
+function testStreamErrorAfterLengthIsReported() returns error? {
+    // After an incomplete answer, the error is reported: it may explain why the answer is incomplete.
+    ChunkResult [chunks, err] = check streamChat("lengtherror");
+    test:assertEquals(finishReasons(chunks), [ai:LENGTH]);
+    test:assertTrue(err is ai:LlmInvalidResponseError);
+    test:assertEquals((<error>err).message(), "Upstream provider failed");
 }
 
 @test:Config {groups: ["stream"]}
@@ -515,6 +603,36 @@ function testStreamOptionsFromExtraBodyIsRetriedOnlyOnce() returns error? {
     stream<ai:ChatMessageChunk, ai:Error?>|ai:Error result = streamingProvider->chatAsStream(userMessage("Hi"));
     test:assertTrue(result is ai:LlmConnectionError);
     test:assertEquals(getRequestBodiesSince(streamKey("rejectstreamoptions"), before).length(), 2);
+}
+
+@test:Config {groups: ["stream"]}
+function testStreamMaxTokensFallbackIsNotRememberedForErrorBody() returns error? {
+    // The retry is answered with HTTP 200 and an error body, so the fallback is not remembered.
+    ModelProvider streamingProvider = check streamProvider("rejectmaxtokensthenjsonerror", maxTokens = 50);
+    string key = streamKey("rejectmaxtokensthenjsonerror");
+    int before = getRequestCount(key);
+    stream<ai:ChatMessageChunk, ai:Error?>|ai:Error result = streamingProvider->chatAsStream(userMessage("Hi"));
+    test:assertTrue(result is ai:LlmInvalidResponseError);
+    stream<ai:ChatMessageChunk, ai:Error?>|ai:Error second = streamingProvider->chatAsStream(userMessage("Hi"));
+    test:assertTrue(second is ai:LlmInvalidResponseError);
+    map<json>[] bodies = getRequestBodiesSince(key, before);
+    test:assertEquals(bodies.length(), 4);
+    test:assertTrue(bodies[2].hasKey("max_tokens"), "The next request starts with the configured field again");
+}
+
+@test:Config {groups: ["stream"]}
+function testStreamOptionsFallbackIsNotRememberedForErrorStream() returns error? {
+    // The retry is answered with HTTP 200 and a stream that only carries an error, so the fallback is not remembered.
+    ModelProvider streamingProvider = check streamProvider("rejectstreamoptionsthenerrorevent");
+    string key = streamKey("rejectstreamoptionsthenerrorevent");
+    int before = getRequestCount(key);
+    ChunkResult [_, err] = readChunks(check startChatStream(streamingProvider, userMessage("Hi")));
+    test:assertTrue(err is ai:LlmInvalidResponseError, string `Expected an error: ${describeError(err)}`);
+    ChunkResult [_, secondErr] = readChunks(check startChatStream(streamingProvider, userMessage("Hi")));
+    test:assertTrue(secondErr is ai:LlmInvalidResponseError);
+    map<json>[] bodies = getRequestBodiesSince(key, before);
+    test:assertEquals(bodies.length(), 4);
+    test:assertTrue(bodies[2].hasKey("stream_options"), "The next request asks for usage again");
 }
 
 @test:Config {groups: ["stream"]}

@@ -28,8 +28,8 @@ OpenAI-compatible servers differ in small ways. Instead of requiring provider-sp
   that ignores `stream: true` and returns the whole response still works: the response is passed on as a stream.
 
 A fallback is used only when the server's error message states that the field or feature is unsupported, and it is
-remembered for the lifetime of the provider instance only after the fallback request succeeds. Each fallback is
-logged as a warning. To avoid the extra requests, set the matching
+remembered for the lifetime of the provider instance only after the fallback request succeeds (for a stream, once its
+first valid event arrives). Each fallback is logged as a warning. To avoid the extra requests, set the matching
 [compatibility](#compatibility-configuration) field (for example, `maxTokensField: MAX_COMPLETION_TOKENS` for OpenAI
 reasoning models such as `gpt-5`).
 
@@ -118,7 +118,9 @@ A stream that ends before the model finishes its answer (for example, when the c
 Reasoning is read from the `reasoning_content` and `reasoning` fields and from `<think>...</think>` blocks in the answer.
 If the server's chat template opens the `<think>` block in the prompt, so that only the closing tag is streamed, the
 reasoning before it cannot be told apart from the answer in time and is streamed as answer text; the closing tag itself
-is removed.
+is removed. A `<think>` block that starts after the answer has started is held back until its `</think>` arrives, and
+then streamed as reasoning; if the answer ends without one, the tag and the text after it are streamed as answer text,
+as `chat` returns them.
 
 ### Step 6: Use with an agent
 

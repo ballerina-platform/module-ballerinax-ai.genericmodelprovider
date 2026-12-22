@@ -41,10 +41,30 @@ type StreamSpan isolated object {
 # expression positions.
 type SseEventStream stream<http:SseEvent, error?>;
 
+# Request-shape fallbacks that a streaming request needed, to be remembered once the response proves valid.
+type PendingFallbacks record {|
+    # The learned state of the provider
+    AdaptiveState adaptiveState;
+    # The max tokens field the server accepted, if the other one was rejected
+    MaxTokensField? maxTokensField;
+    # Whether the server rejected `stream_options`
+    boolean streamOptionsRejected;
+|};
+
+# An opened streaming response.
+type OpenedStream record {|
+    # The events of the response
+    SseEventStream events;
+    # The fallbacks to remember once the first valid event arrives, if any were needed
+    PendingFallbacks? fallbacks;
+|};
+
 # Sends a streaming chat completion request and returns its events. Applies the same request shaping as
 # `sendChatCompletion` (the max tokens field, `extraBody` and `dropParams`), and adds `stream: true` and
 # `stream_options: {include_usage: true}`. If the server rejects `stream_options` or the max tokens field, the request
-# is retried once without it (or with the other max tokens field), and the choice is remembered.
+# is retried once without it (or with the other max tokens field). The choice is remembered by the stream's iterator
+# once the first valid event of the response arrives, so that an HTTP 2xx response carrying an error does not make
+# a wrong choice stick.
 # A server that ignores `stream: true` and answers with a whole JSON completion is supported too: the completion is
 # returned as a single event, followed by the `[DONE]` sentinel.
 #
@@ -54,10 +74,10 @@ type SseEventStream stream<http:SseEvent, error?>;
 # + maxTokens - Maximum tokens to generate. The field is omitted when `()`
 # + compatibility - Compatibility settings
 # + adaptiveState - Learned fallbacks for this provider instance
-# + return - The events of the response, or an error if the stream could not be opened
+# + return - The events of the response and the fallbacks to remember, or an error if the stream could not be opened
 isolated function openChatCompletionStream(http:Client llmClient, map<string> & readonly headers, map<json> body,
         int? maxTokens, readonly & CompatibilityConfig compatibility, AdaptiveState adaptiveState)
-        returns SseEventStream|ai:Error {
+        returns OpenedStream|ai:Error {
     MaxTokensField maxTokensField = adaptiveState.getMaxTokensField(compatibility);
     boolean maxTokensFieldRetried = false;
     boolean includeStreamOptions = !adaptiveState.isStreamOptionsRejected();
@@ -67,14 +87,16 @@ isolated function openChatCompletionStream(http:Client llmClient, map<string> & 
                 compatibility);
         http:Response|ai:LlmConnectionError response = postStream(llmClient, headers, requestBody);
         if response is http:Response {
-            // Fallbacks are remembered only once the request they changed has succeeded.
-            if maxTokensFieldRetried {
-                adaptiveState.setMaxTokensField(maxTokensField);
+            SseEventStream events = check toEventStream(response, headers);
+            PendingFallbacks? fallbacks = ();
+            if maxTokensFieldRetried || streamOptionsRetried {
+                fallbacks = {
+                    adaptiveState,
+                    maxTokensField: maxTokensFieldRetried ? maxTokensField : (),
+                    streamOptionsRejected: streamOptionsRetried
+                };
             }
-            if streamOptionsRetried {
-                adaptiveState.markStreamOptionsRejected();
-            }
-            return toEventStream(response, headers);
+            return {events, fallbacks};
         }
         if !streamOptionsRetried && requestBody.hasKey(STREAM_OPTIONS_FIELD) && isStreamOptionsRejected(response) {
             // Usage reporting is optional; without it, token counts are only recorded if the server sends them anyway.
@@ -293,14 +315,27 @@ type TextSegment record {|
 |};
 
 # Splits streamed answer text into answer text and the reasoning inside `<think>...</think>` blocks, which some
-# servers (e.g. vLLM or LM Studio serving reasoning models without a reasoning parser) leave in the content.
-# A tag split across fragments is held back until the next fragment shows whether it is a tag.
-# A closing tag without an opening tag (when the prompt template opened the block) is dropped; the text before it
-# was already streamed as answer text, because it cannot be recognized as reasoning until the tag arrives.
+# servers (e.g. vLLM or LM Studio serving reasoning models without a reasoning parser) leave in the content. The
+# result matches what `chat` returns for the same text:
+#
+# - A block at the start of the answer (the usual reasoning block) is streamed as reasoning as it arrives.
+# - A `<think>` later in the answer (e.g. an answer that quotes the tag) is held back until its `</think>` arrives,
+#   and is then emitted as reasoning. If the stream ends first, the tag and the held text are emitted as answer text,
+#   since `chat` only strips blocks that are closed.
+# - A tag split across fragments is held back until the next fragment shows whether it is a tag.
+# - A closing tag without an opening tag (when the prompt template opened the block) is dropped; the text before it
+#   was already streamed as answer text, because it cannot be recognized as reasoning until the tag arrives.
 class ThinkTagSplitter {
+    // Whether a block at the start of the answer is being streamed as reasoning.
     private boolean inThink = false;
+    // Whether a block later in the answer is being held back until it is closed.
+    private boolean inHeldThink = false;
+    // The text of the held block, without its `<think>` tag.
+    private string held = "";
     // Text held back because it may be the start of a tag.
     private string pending = "";
+    // Whether answer text other than whitespace has been emitted.
+    private boolean answerStarted = false;
     // Whether to drop whitespace at the start of the answer text after a reasoning block.
     private boolean trimLeadingAnswer = false;
 
@@ -313,6 +348,20 @@ class ThinkTagSplitter {
         self.pending = "";
         TextSegment[] segments = [];
         while rest.length() > 0 {
+            if self.inHeldThink {
+                // The closing tag may be split across fragments, so it is searched for in all the held text.
+                string held = self.held + rest;
+                int? endIndex = held.indexOf(THINK_END_TAG);
+                if endIndex is () {
+                    self.held = held;
+                    break;
+                }
+                self.append(segments, true, held.substring(0, endIndex));
+                rest = held.substring(endIndex + THINK_END_TAG.length());
+                self.held = "";
+                self.inHeldThink = false;
+                continue;
+            }
             if self.inThink {
                 int? endIndex = rest.indexOf(THINK_END_TAG);
                 if endIndex is int {
@@ -332,7 +381,11 @@ class ThinkTagSplitter {
             if startIndex is int && (strayEndIndex is () || startIndex < strayEndIndex) {
                 self.append(segments, false, rest.substring(0, startIndex));
                 rest = rest.substring(startIndex + THINK_START_TAG.length());
-                self.inThink = true;
+                if self.answerStarted {
+                    self.inHeldThink = true;
+                } else {
+                    self.inThink = true;
+                }
                 continue;
             }
             if strayEndIndex is int {
@@ -349,13 +402,21 @@ class ThinkTagSplitter {
         return segments;
     }
 
-    # Returns the text held back, once the stream has ended.
+    # Returns the text held back, once the stream has ended. An unclosed block later in the answer is returned as
+    # answer text, with its `<think>` tag.
     #
-    # + return - The remaining segment, if any
+    # + return - The remaining segments, if any
     isolated function drain() returns TextSegment[] {
         string pending = self.pending;
         self.pending = "";
         TextSegment[] segments = [];
+        if self.inHeldThink {
+            string held = THINK_START_TAG + self.held + pending;
+            self.held = "";
+            self.inHeldThink = false;
+            self.append(segments, false, held);
+            return segments;
+        }
         self.append(segments, self.inThink, pending);
         return segments;
     }
@@ -371,6 +432,9 @@ class ThinkTagSplitter {
         }
         if segmentText == "" {
             return;
+        }
+        if !reasoning && segmentText.trim() != "" {
+            self.answerStarted = true;
         }
         if segments.length() > 0 && segments[segments.length() - 1].reasoning == reasoning {
             segments[segments.length() - 1].text += segmentText;
@@ -421,6 +485,8 @@ type StreamedToolCall record {|
     string name?;
     # The argument fragments, in the order they arrived (only kept when the output is collected)
     string[] argumentFragments = [];
+    # Whether the server has identified the call by an index
+    boolean indexed = false;
 |};
 
 # Iterates the events of a streamed chat completion, mapping each onto `ai:ChatMessageChunk`s.
@@ -433,7 +499,9 @@ type StreamedToolCall record {|
 #   tracing is enabled.
 # - The response is complete when a finish reason or the `[DONE]` sentinel is received. A stream that ends before
 #   that was cut off, so it ends with an `ai:LlmConnectionError`. An error sent by the server ends the stream with an
-#   `ai:LlmInvalidResponseError` carrying its message, and so does a malformed chunk.
+#   `ai:LlmInvalidResponseError` carrying its message, and so does a malformed chunk. After a complete answer (a `stop`
+#   or `tool_calls` finish reason), an error is only logged, as a read error is.
+# - Request-shape fallbacks the request needed are remembered once the first valid event arrives.
 # - The event stream and the span are closed exactly once: at the end of the response, on the first error, or when
 #   the caller closes the stream.
 class ChatCompletionStreamIterator {
@@ -456,22 +524,29 @@ class ChatCompletionStreamIterator {
     private boolean finishReasonEmitted = false;
     private boolean toolCallsSeen = false;
     private string? responseId = ();
-    // The index given to each call, by the key the server identifies it with (see `toolCallKey`).
+    // The index given to each call, by each key the server identifies it with (see `resolveToolCall`).
     private final map<int> toolCallIndexByKey = {};
     private final StreamedToolCall[] toolCalls = [];
-    private string? lastToolCallKey = ();
+    // The call that the last tool call fragment belonged to.
+    private int? lastToolCallIndex = ();
     private final string[] contentFragments = [];
     private final string[] reasoningFragments = [];
     private final string[] thinkReasoningFragments = [];
+    // The finish reason received, if any.
+    private ai:FinishReason? finishReason = ();
+    // Request-shape fallbacks to remember once the first valid event arrives.
+    private PendingFallbacks? fallbacks;
 
     isolated function init(SseEventStream events, StreamSpan span, map<string> & readonly headers,
-            ReasoningStore? reasoningStore, boolean recordOutput = tracing:isTracingEnabled()) {
+            ReasoningStore? reasoningStore, boolean recordOutput = tracing:isTracingEnabled(),
+            PendingFallbacks? fallbacks = ()) {
         self.events = events;
         self.span = span;
         self.headers = headers;
         self.reasoningStore = reasoningStore;
         self.recordOutput = recordOutput;
         self.collectOutput = recordOutput || reasoningStore is ReasoningStore;
+        self.fallbacks = fallbacks;
     }
 
     public isolated function next() returns record {|ai:ChatMessageChunk value;|}|ai:Error? {
@@ -502,9 +577,19 @@ class ChatCompletionStreamIterator {
                 continue;
             }
             ai:Error? err = self.processEvent(event.value);
-            if err is ai:Error {
-                return self.endWithError(err);
+            if err is () {
+                continue;
             }
+            ai:FinishReason? finishReason = self.finishReason;
+            if finishReason == ai:STOP || finishReason == ai:TOOL_CALLS {
+                // The answer was already complete, so an error sent after it (e.g. a proxy's timeout notice) only ends
+                // the stream, as a read error does. After an incomplete answer (`length`, `content_filter`, ...), the
+                // error is reported: it often explains why the answer is incomplete.
+                log:printWarn("The model sent an error after its complete streaming response", err);
+                self.complete();
+                continue;
+            }
+            return self.endWithError(err);
         }
     }
 
@@ -541,6 +626,7 @@ class ChatCompletionStreamIterator {
             return;
         }
         if data == STREAM_DONE_SENTINEL {
+            self.rememberFallbacks();
             self.completed = true;
             self.complete();
             return;
@@ -561,6 +647,7 @@ class ChatCompletionStreamIterator {
         if chunk is error {
             return error ai:LlmInvalidResponseError("Unexpected chunk received from the model", chunk);
         }
+        self.rememberFallbacks();
         self.recordObservations(chunk, payload);
 
         StreamChoice? choice = getFirstStreamChoice(chunk?.choices);
@@ -576,7 +663,25 @@ class ChatCompletionStreamIterator {
         if finishReason is string && finishReason.trim() != "" {
             self.completed = true;
             self.span.addFinishReason(finishReason);
-            self.emitFinish(mapFinishReason(finishReason, self.toolCallsSeen));
+            ai:FinishReason mappedReason = mapFinishReason(finishReason, self.toolCallsSeen);
+            self.finishReason = mappedReason;
+            self.emitFinish(mappedReason);
+        }
+    }
+
+    // Remembers the request-shape fallbacks the request needed, now that the response has proved valid.
+    private isolated function rememberFallbacks() {
+        PendingFallbacks? fallbacks = self.fallbacks;
+        if fallbacks is () {
+            return;
+        }
+        self.fallbacks = ();
+        MaxTokensField? maxTokensField = fallbacks.maxTokensField;
+        if maxTokensField is MaxTokensField {
+            fallbacks.adaptiveState.setMaxTokensField(maxTokensField);
+        }
+        if fallbacks.streamOptionsRejected {
+            fallbacks.adaptiveState.markStreamOptionsRejected();
         }
     }
 
@@ -618,16 +723,23 @@ class ChatCompletionStreamIterator {
             self.emitText(self.thinkTagSplitter.push(content));
         }
         ai:ToolCallChunk[] toolCallChunks = [];
-        foreach [int, StreamToolCall] [position, toolCall] in (delta?.tool_calls ?: []).enumerate() {
-            string key = self.toolCallKey(toolCall, position, (delta?.tool_calls ?: []).length());
-            ai:ToolCallChunk? toolCallChunk = self.toToolCallChunk(key, toolCall?.id, toolCall?.'function);
+        StreamToolCall[] deltaToolCalls = delta?.tool_calls ?: [];
+        foreach [int, StreamToolCall] [position, toolCall] in deltaToolCalls.enumerate() {
+            int? serverIndex = toolCall?.index;
+            string? id = normalizeToolCallId(toolCall?.id);
+            // Several calls in one event without an index or id are told apart by their position.
+            string? positionKey = serverIndex is () && id is () && deltaToolCalls.length() > 1
+                ? string `position:${position}` : ();
+            int index = self.resolveToolCall(serverIndex, id, positionKey, hasName(toolCall?.'function));
+            ai:ToolCallChunk? toolCallChunk = self.toToolCallChunk(index, id, toolCall?.'function);
             if toolCallChunk is ai:ToolCallChunk {
                 toolCallChunks.push(toolCallChunk);
             }
         }
         StreamFunctionCall? functionCall = delta?.function_call;
         if functionCall is StreamFunctionCall && toolCallChunks.length() == 0 {
-            ai:ToolCallChunk? toolCallChunk = self.toToolCallChunk("function_call", (), functionCall);
+            int index = self.resolveToolCall((), (), "function_call", hasName(functionCall));
+            ai:ToolCallChunk? toolCallChunk = self.toToolCallChunk(index, (), functionCall);
             if toolCallChunk is ai:ToolCallChunk {
                 toolCallChunks.push(toolCallChunk);
             }
@@ -638,34 +750,37 @@ class ChatCompletionStreamIterator {
         }
     }
 
-    // Returns the key that identifies the call a tool call fragment belongs to: its index, or else its id, or else
-    // its position among several calls in one event, or else the last call (a continuation fragment).
-    private isolated function toolCallKey(StreamToolCall toolCall, int position, int count) returns string {
-        int? index = toolCall?.index;
-        if index is int {
-            return string `index:${index}`;
-        }
-        string? id = normalizeToolCallId(toolCall?.id);
-        if id is string {
-            return string `id:${id}`;
-        }
-        if count > 1 {
-            return string `position:${position}`;
-        }
-        return self.lastToolCallKey ?: "position:0";
-    }
-
-    // Maps a tool call fragment onto a `ToolCallChunk`, or `()` if it carries nothing new.
-    private isolated function toToolCallChunk(string key, string? rawId, StreamFunctionCall? 'function)
-            returns ai:ToolCallChunk? {
-        string? id = normalizeToolCallId(rawId);
-        int? knownIndex = self.toolCallIndexByKey[key];
-        if knownIndex is int && id is string {
-            string? knownId = self.toolCalls[knownIndex]?.id;
-            if knownId is string && knownId != id {
-                // A new call under a key already in use (e.g. a server that gives every call index 0).
-                knownIndex = ();
+    // Returns the index of the call that a tool call fragment belongs to, adding a call if the fragment starts one.
+    // A call is identified by its id, its index, or its position key, whichever the fragment carries; a fragment with
+    // none of them continues the last call. Every key a fragment carries is linked to the call, so a later fragment
+    // that carries only one of them (only the index, or only the id) still reaches the same call.
+    private isolated function resolveToolCall(int? serverIndex, string? id, string? positionKey, boolean named)
+            returns int {
+        string? indexKey = serverIndex is int ? string `index:${serverIndex}` : ();
+        string? idKey = id is string ? string `id:${id}` : ();
+        // An id identifies a call exactly, so it is looked up first.
+        int? knownIndex = idKey is string ? self.toolCallIndexByKey[idKey] : ();
+        if knownIndex is () && indexKey is string {
+            knownIndex = self.toolCallIndexByKey[indexKey];
+            if knownIndex is int && id is string {
+                string? knownId = self.toolCalls[knownIndex]?.id;
+                if knownId is string && knownId != id {
+                    // A new call under an index already in use (e.g. a server that gives every call index 0).
+                    knownIndex = ();
+                }
+            } else if knownIndex is () && id is () && !named {
+                // A continuation that carries only an index, of a call that was started with only an id.
+                int? lastIndex = self.lastToolCallIndex;
+                if lastIndex is int && !self.toolCalls[lastIndex].indexed {
+                    knownIndex = lastIndex;
+                }
             }
+        }
+        if knownIndex is () && positionKey is string {
+            knownIndex = self.toolCallIndexByKey[positionKey];
+        }
+        if knownIndex is () && indexKey is () && idKey is () && positionKey is () {
+            knownIndex = self.lastToolCallIndex;
         }
         int index;
         if knownIndex is int {
@@ -674,8 +789,21 @@ class ChatCompletionStreamIterator {
             index = self.toolCalls.length();
             self.toolCalls.push({index});
         }
-        self.toolCallIndexByKey[key] = index;
-        self.lastToolCallKey = key;
+        foreach string? key in [indexKey, idKey, positionKey] {
+            if key is string {
+                self.toolCallIndexByKey[key] = index;
+            }
+        }
+        if indexKey is string {
+            self.toolCalls[index].indexed = true;
+        }
+        self.lastToolCallIndex = index;
+        return index;
+    }
+
+    // Maps a tool call fragment of the call at `index` onto a `ToolCallChunk`, or `()` if it carries nothing new.
+    private isolated function toToolCallChunk(int index, string? id, StreamFunctionCall? 'function)
+            returns ai:ToolCallChunk? {
 
         StreamedToolCall toolCall = self.toolCalls[index];
         ai:ToolCallChunk chunk = {index};
@@ -851,4 +979,13 @@ isolated function toFunctionCall(StreamedToolCall toolCall) returns ai:FunctionC
         functionCall.id = id;
     }
     return functionCall;
+}
+
+# Checks whether a function call fragment carries the function name, which only the first fragment of a call does.
+#
+# + 'function - The function call fragment
+# + return - `true` if it has a non-empty name
+isolated function hasName(StreamFunctionCall? 'function) returns boolean {
+    string? name = 'function?.name;
+    return name is string && name != "";
 }

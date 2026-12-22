@@ -243,6 +243,77 @@ isolated function streamScenarioResponse(string scenario, map<json> body) return
             }
             return sseResponse([delta({content: "OK"}), finish("stop")]);
         }
+        "quotedthink" => {
+            // An answer that quotes `<think>` and never closes it.
+            return sseResponse([
+                delta({content: "Use the "}),
+                delta({content: "<think> tag"}),
+                delta({content: " to mark reasoning."}),
+                finish("stop")
+            ]);
+        }
+        "midthink" => {
+            // A closed block after the answer has started, with the closing tag split across fragments.
+            return sseResponse([
+                delta({content: "Before <think>no"}),
+                delta({content: "te</thi"}),
+                delta({content: "nk> after"}),
+                finish("stop")
+            ]);
+        }
+        "erroraftertoolcalls" => {
+            // An error event (e.g. a proxy's timeout notice) after a complete answer.
+            return rawSseResponse(sseData(delta({tool_calls: [toolCallFragment(0, "call_1", "getWeather", "{}")]}))
+                + sseData(finish("tool_calls")) + "event: error\ndata: Proxy timeout\n\n");
+        }
+        "errorafterstop" => {
+            return sseResponse([
+                delta({content: "Complete"}),
+                finish("stop"),
+                {"error": {"message": "Proxy timeout"}}
+            ], false);
+        }
+        "idonlycontinuation" => {
+            // The first fragment of a call has its index and id; a later one has only the id.
+            return sseResponse([
+                delta({tool_calls: [toolCallFragment(0, "call_1", "getWeather", "")]}),
+                delta({tool_calls: [{id: "call_1", 'function: {arguments: "{\"city\":\"A\"}"}}]}),
+                finish("tool_calls")
+            ]);
+        }
+        "indexonlycontinuation" => {
+            // The first fragment of a call has only its id; a later one has only the index.
+            return sseResponse([
+                delta({tool_calls: [{id: "call_1", 'type: "function", 'function: {name: "getWeather", arguments: ""}}]}),
+                delta({tool_calls: [{index: 0, 'function: {arguments: "{\"city\":\"A\"}"}}]}),
+                finish("tool_calls")
+            ]);
+        }
+        "rejectmaxtokensthenjsonerror" => {
+            // The retry is accepted with HTTP 200, but the body is an error.
+            if body.hasKey("max_tokens") {
+                http:Response rejection = new;
+                rejection.statusCode = 400;
+                rejection.setJsonPayload({
+                    "error": {
+                        "message": "Unsupported parameter: 'max_tokens' is not supported with this model. " +
+                            "Use 'max_completion_tokens' instead.",
+                        "param": "max_tokens"
+                    }
+                });
+                return rejection;
+            }
+            http:Response response = new;
+            response.setJsonPayload({"error": {"message": "Gateway error"}});
+            return response;
+        }
+        "rejectstreamoptionsthenerrorevent" => {
+            // The retry is accepted with HTTP 200, but the stream only carries an error.
+            if body.hasKey("stream_options") {
+                return mockErrorResponse(400, "Unrecognized request argument supplied: stream_options");
+            }
+            return sseResponse([{"error": {"message": "Gateway error"}}], false);
+        }
         "rejectmaxtokens" => {
             if body.hasKey("max_tokens") {
                 http:Response response = new;
